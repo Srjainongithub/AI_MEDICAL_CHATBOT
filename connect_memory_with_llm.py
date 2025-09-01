@@ -1,61 +1,270 @@
-import os
+"""
+Retrieval + LLM orchestration for the AI Medical RAG Chatbot.
 
-from langchain_huggingface import HuggingFaceEndpoint
-from langchain_core.prompts import PromptTemplate
-from langchain.chains import RetrievalQA
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
-
-## Uncomment the following files if you're not using pipenv as your virtual environment manager
-#from dotenv import load_dotenv, find_dotenv
-#load_dotenv(find_dotenv())
-
-
-# Step 1: Setup LLM (Mistral with HuggingFace)
-HF_TOKEN=os.environ.get("HF_TOKEN")
-HUGGINGFACE_REPO_ID="mistralai/Mistral-7B-Instruct-v0.3"
-
-def load_llm(huggingface_repo_id):
-    llm = HuggingFaceEndpoint(
-    repo_id="mistralai/Mistral-7B-Instruct-v0.3",
-    task="text-generation",   # <- this line is crucial
-    huggingfacehub_api_token=os.environ["HF_TOKEN"]
-)
-    return llm
-
-# Step 2: Connect LLM with FAISS and Create chain
-
-CUSTOM_PROMPT_TEMPLATE = """
-Use the pieces of information provided in the context to answer user's question.
-If you dont know the answer, just say that you dont know, dont try to make up an answer. 
-Dont provide anything out of the given context
-
-Context: {context}
-Question: {question}
-
-Start the answer directly. No small talk please.
+Provides a single entry function `answer_question` which:
+- Loads FAISS index from `vectorstore/db_faiss`
+- Retrieves top-k relevant chunks
+- Composes a grounded prompt with a medical disclaimer
+- Calls Google Gemini (free API) to generate an answer
+- Returns the answer, citations, used chunks, and token info if available
 """
 
-def set_custom_prompt(custom_prompt_template):
-    prompt=PromptTemplate(template=custom_prompt_template, input_variables=["context", "question"])
-    return prompt
+from __future__ import annotations
 
-# Load Database
-DB_FAISS_PATH="vectorstore/db_faiss"
-embedding_model=HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-db=FAISS.load_local(DB_FAISS_PATH, embedding_model, allow_dangerous_deserialization=True)
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
-# Create QA chain
-qa_chain=RetrievalQA.from_chain_type(
-    llm=load_llm(HUGGINGFACE_REPO_ID),
-    chain_type="stuff",
-    retriever=db.as_retriever(search_kwargs={'k':3}),
-    return_source_documents=True,
-    chain_type_kwargs={'prompt':set_custom_prompt(CUSTOM_PROMPT_TEMPLATE)}
-)
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.traceback import install as rich_install
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
+import google.generativeai as genai
+from langchain_core.embeddings import Embeddings
 
-# Now invoke with a single query
-user_query=input("Write Query Here: ")
-response=qa_chain.invoke({'query': user_query})
-print("RESULT: ", response["result"])
-print("SOURCE DOCUMENTS: ", response["source_documents"])
+
+VECTORSTORE_DIR = Path("vectorstore/db_faiss")
+console = Console(highlight=False)
+rich_install(show_locals=True)
+
+
+@dataclass
+class Citation:
+    source: str
+    page: int | None
+    score: float | None
+
+
+def _format_prompt(
+    question: str,
+    context_docs: List[Document],
+    chat_history: List[Tuple[str, str]],
+) -> str:
+    system_instructions = (
+        "You are a helpful medical information assistant. You are NOT a doctor and do not provide medical diagnoses. "
+        "Use only the provided CONTEXT to answer. If the answer is not in the context, say you don't know and suggest consulting a medical professional. "
+        "Cite sources with filename and page numbers."
+    )
+
+    history_str = "\n".join(
+        [f"User: {u}\nAssistant: {a}" for u, a in chat_history[-6:]]
+    )
+    context_str = "\n\n".join(
+        [
+            f"Source: {d.metadata.get('source')} (page {d.metadata.get('page')})\n{d.page_content}"
+            for d in context_docs
+        ]
+    )
+
+    user_prompt = (
+        f"SYSTEM:\n{system_instructions}\n\n"
+        f"PREVIOUS CHAT (may be incomplete):\n{history_str}\n\n"
+        f"CONTEXT (use for grounding and citations):\n{context_str}\n\n"
+        f"QUESTION: {question}\n\n"
+        "Respond with a concise, factual answer grounded in the CONTEXT, followed by a 'Sources' section listing 'filename (page), score if available'."
+    )
+    return user_prompt
+
+
+def _call_gemini_chat(
+    prompt: str, model: str, temperature: float, api_key: str
+) -> Tuple[str, Dict[str, Any]]:
+    genai.configure(api_key=api_key)
+    generation_config = {"temperature": temperature}
+    mdl = genai.GenerativeModel(
+        model_name=model, generation_config=generation_config
+    )
+    resp = mdl.generate_content([prompt])
+    return (resp.text or ""), {}
+
+
+def stream_gemini_chat(
+    prompt: str, model: str, temperature: float, api_key: str
+):
+    """Yield tokens using Gemini streaming API."""
+    genai.configure(api_key=api_key)
+    generation_config = {"temperature": temperature}
+    mdl = genai.GenerativeModel(
+        model_name=model, generation_config=generation_config
+    )
+    stream = mdl.generate_content([prompt], stream=True)
+    for chunk in stream:
+        try:
+            if hasattr(chunk, "text") and chunk.text:
+                yield chunk.text
+        except Exception:
+            continue
+
+
+class GeminiEmbeddingsLite(Embeddings):
+    def __init__(
+        self,
+        model: str = "models/text-embedding-004",
+        api_key: str | None = None,
+    ) -> None:
+        self.model = model
+        if api_key:
+            genai.configure(api_key=api_key)
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        vectors: List[List[float]] = []
+        for t in texts:
+            res = genai.embed_content(model=self.model, content=t)
+            vec = (
+                res.get("embedding")
+                if isinstance(res, dict)
+                else getattr(res, "embedding", None)
+            )
+            if isinstance(vec, dict) and "values" in vec:
+                vec = vec.get("values")
+            if not vec:
+                raise ValueError("Embedding response missing 'embedding' field")
+            vectors.append(vec)  # type: ignore[arg-type]
+        return vectors
+
+    def embed_query(self, text: str) -> List[float]:
+        res = genai.embed_content(model=self.model, content=text)
+        vec = (
+            res.get("embedding")
+            if isinstance(res, dict)
+            else getattr(res, "embedding", None)
+        )
+        if isinstance(vec, dict) and "values" in vec:
+            vec = vec.get("values")
+        if not vec:
+            raise ValueError("Embedding response missing 'embedding' field")
+        return vec  # type: ignore[return-value]
+
+
+def _retrieve(
+    query: str, k: int, score_threshold: float | None = None
+) -> Tuple[List[Document], List[float]]:
+    if not (VECTORSTORE_DIR / "index.faiss").exists():
+        msg = f"Vectorstore not found at {VECTORSTORE_DIR}. Build the index from the sidebar or run the ingestion script."
+        console.print(f"[ERROR] {msg}")
+        raise FileNotFoundError(msg)
+
+    # Embeddings must match those used during indexing
+    embeddings = GeminiEmbeddingsLite(
+        model=os.getenv("EMBEDDING_MODEL", "models/text-embedding-004"),
+        api_key=os.getenv("GEMINI_API_KEY"),
+    )
+    console.print("[INFO] Loading FAISS index and retrieving…")
+    vs = FAISS.load_local(
+        str(VECTORSTORE_DIR), embeddings, allow_dangerous_deserialization=True
+    )
+    docs_and_scores = vs.similarity_search_with_score(query, k=k)
+    # Lower score is more similar for FAISS L2 distance
+    if score_threshold is not None and score_threshold > 0:
+        docs_and_scores = [
+            (d, s) for d, s in docs_and_scores if float(s) <= score_threshold
+        ]
+    documents = [d for d, _ in docs_and_scores]
+    scores = [float(s) for _, s in docs_and_scores]
+    return documents, scores
+
+
+def retrieve_context(
+    query: str, top_k: int, score_threshold: float | None = None
+) -> Tuple[List[Document], List[float]]:
+    return _retrieve(query, k=top_k, score_threshold=score_threshold)
+
+
+def build_prompt(
+    question: str, docs: List[Document], chat_history: List[Tuple[str, str]]
+) -> str:
+    return _format_prompt(question, docs, chat_history)
+
+
+def answer_question(
+    query: str,
+    chat_history: List[Tuple[str, str]] | None = None,
+    top_k: int = 4,
+    temperature: float = 0.1,
+    model: str | None = None,
+    score_threshold: float | None = None,
+) -> Dict[str, Any]:
+    """Answer a question using RAG over the FAISS index.
+
+    Returns a dictionary with keys: final_answer, citations, used_chunks, token_counts.
+    """
+    load_dotenv(override=False)
+    start = time.time()
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return {
+            "final_answer": "Gemini API key is missing. Please set GEMINI_API_KEY in your environment or via the sidebar.",
+            "citations": [],
+            "used_chunks": [],
+            "token_counts": {},
+            "error": True,
+        }
+    model_name = model or os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+
+    try:
+        docs, scores = _retrieve(
+            query, k=top_k, score_threshold=score_threshold
+        )
+    except FileNotFoundError as exc:
+        console.print(f"[ERROR] Retrieval failed: {exc}")
+        return {
+            "final_answer": str(exc),
+            "citations": [],
+            "used_chunks": [],
+            "token_counts": {},
+            "error": True,
+        }
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[ERROR] Failed to retrieve from index: {exc}")
+        return {
+            "final_answer": f"Failed to retrieve from index: {exc}",
+            "citations": [],
+            "used_chunks": [],
+            "token_counts": {},
+            "error": True,
+        }
+
+    prompt = _format_prompt(query, docs, chat_history or [])
+
+    try:
+        console.print(
+            f"[INFO] Calling Gemini model '{model_name}' with temperature={temperature}…"
+        )
+        answer, usage = _call_gemini_chat(
+            prompt, model=model_name, temperature=temperature, api_key=api_key
+        )
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[ERROR] Gemini generation failed: {exc}")
+        return {
+            "final_answer": f"Gemini generation failed: {exc}",
+            "citations": [],
+            "used_chunks": [],
+            "token_counts": {},
+            "error": True,
+        }
+
+    citations: List[Dict[str, Any]] = []
+    for d, s in zip(docs, scores):
+        citations.append(
+            {
+                "source": d.metadata.get("source"),
+                "page": d.metadata.get("page"),
+                "score": float(s) if s is not None else None,
+            }
+        )
+
+    end = time.time()
+    meta = {"latency_s": round(end - start, 3)}
+    meta.update(usage or {})
+
+    return {
+        "final_answer": answer,
+        "citations": citations,
+        "used_chunks": docs,
+        "token_counts": meta,
+        "error": False,
+    }
