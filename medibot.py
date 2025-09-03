@@ -1,101 +1,206 @@
+from __future__ import annotations
+
 import os
+import subprocess
+from pathlib import Path
+from typing import List, Tuple
+
 import streamlit as st
 from dotenv import load_dotenv
-from langchain.embeddings import HuggingFaceEmbeddings
-from langchain.chains import RetrievalQA
-from langchain_community.vectorstores import FAISS
-from langchain_core.prompts import PromptTemplate
-from langchain_huggingface import HuggingFaceEndpoint
+from rich.console import Console
+from rich.traceback import install as rich_install
 
-# Load environment variables
-load_dotenv()
-HF_TOKEN = os.getenv("HF_TOKEN")
+from connect_memory_with_llm import (
+    retrieve_context,
+    build_prompt,
+    stream_gemini_chat,
+)
 
-DB_FAISS_PATH = "vectorstore/db_faiss"
 
-# UI Config
-st.set_page_config(page_title="AI Medical Chatbot", page_icon="🩺", layout="wide")
+APP_TITLE = "AI Medical RAG Chatbot"
+VECTORSTORE_DIR = Path("vectorstore/db_faiss")
+console = Console(highlight=False)
+rich_install(show_locals=True)
 
-@st.cache_resource
-def get_vectorstore():
-    embedding_model = HuggingFaceEmbeddings(model_name='sentence-transformers/all-MiniLM-L6-v2')
-    db = FAISS.load_local(DB_FAISS_PATH, embedding_model, allow_dangerous_deserialization=True)
-    return db
 
-def set_custom_prompt(custom_prompt_template):
-    prompt = PromptTemplate(template=custom_prompt_template, input_variables=["context", "question"])
-    return prompt
-
-def load_llm(huggingface_repo_id):
-    return HuggingFaceEndpoint(
-        repo_id=huggingface_repo_id,
-        task="text-generation",
-        temperature=0.5,
-        model_kwargs={
-            "token": HF_TOKEN,
-            "max_length": 512
+def ensure_session_state() -> None:
+    if "messages" not in st.session_state:
+        st.session_state.messages = []  # list[dict(role, content)]
+    if "params" not in st.session_state:
+        st.session_state.params = {
+            "model": os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
+            "temperature": float(os.getenv("TEMPERATURE", "0.1")),
+            "top_k": int(os.getenv("TOP_K", "4")),
+            "score_threshold": 0.0,
         }
+    if "index_ready" not in st.session_state:
+        st.session_state.index_ready = (
+            VECTORSTORE_DIR / "index.faiss"
+        ).exists()
+
+
+def sidebar_controls() -> None:
+    with st.sidebar:
+        st.header("Settings")
+        gem_api = st.text_input(
+            "Gemini API Key",
+            type="password",
+            value=os.getenv("GEMINI_API_KEY", ""),
+        )
+        if gem_api:
+            os.environ["GEMINI_API_KEY"] = gem_api
+
+        st.session_state.params["model"] = st.selectbox(
+            "Gemini Model",
+            ["gemini-1.5-flash", "gemini-1.5-pro"],
+            index=(
+                ["gemini-1.5-flash", "gemini-1.5-pro"].index(
+                    st.session_state.params["model"]
+                )
+                if st.session_state.params["model"]
+                in ["gemini-1.5-flash", "gemini-1.5-pro"]
+                else 0
+            ),
+        )
+        st.session_state.params["temperature"] = st.slider(
+            "Temperature",
+            0.0,
+            1.0,
+            st.session_state.params["temperature"],
+            0.05,
+        )
+        st.session_state.params["top_k"] = st.slider(
+            "Top K", 1, 10, st.session_state.params["top_k"], 1
+        )
+        st.session_state.params["score_threshold"] = st.number_input(
+            "Score threshold (lower is more similar; 0 to disable)",
+            min_value=0.0,
+            max_value=5.0,
+            value=float(st.session_state.params["score_threshold"]),
+            step=0.05,
+        )
+
+        st.divider()
+        if st.button("(Re)build index"):
+            with st.status("Rebuilding index...", expanded=True) as status:
+                status.write("Starting ingestion of PDFs from data/…")
+                try:
+                    # Run as a subprocess to avoid blocking UI with imports
+                    result = subprocess.run(
+                        ["python", "create_memory_for_llm.py"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if result.returncode == 0:
+                        status.update(
+                            label="Index built successfully", state="complete"
+                        )
+                        st.session_state.index_ready = True
+                        st.success(result.stdout)
+                    else:
+                        status.update(label="Index build failed", state="error")
+                        st.error(result.stderr or result.stdout)
+                except Exception as exc:  # noqa: BLE001
+                    status.update(label="Index build failed", state="error")
+                    st.error(f"Failed to run ingestion: {exc}")
+
+
+def render_disclaimer() -> None:
+    st.markdown(
+        """
+        <div style="padding:0.75rem;border:1px solid #f39c12;background:#fff8e1;border-radius:8px;">
+        <strong>Medical Disclaimer:</strong> This chatbot provides educational information only and is not a substitute for professional medical advice, diagnosis, or treatment. Always consult a qualified healthcare provider with questions about a medical condition.
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-def main():
-    st.sidebar.title("🧠 AI Medical Chatbot")
-    st.sidebar.markdown("Ask health-related queries using AI powered by HuggingFace and LangChain.")
-    st.sidebar.info("📌 Note: This is an educational project. Not a substitute for professional medical advice.")
-    st.sidebar.markdown("---")
 
-    st.title("🩺 Ask your medical question below")
-
-    if HF_TOKEN is None:
-        st.error("❌ Hugging Face token not found! Please check your .env file.")
-        return
-
-    if 'messages' not in st.session_state:
-        st.session_state.messages = []
-
+def render_chat() -> None:
     for msg in st.session_state.messages:
-        with st.chat_message(msg['role']):
-            st.markdown(msg['content'])
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
 
-    prompt = st.chat_input("Type your medical question here...")
+    if query := st.chat_input(
+        "Ask a medical question based on your documents…"
+    ):
+        st.session_state.messages.append({"role": "user", "content": query})
+        with st.chat_message("user"):
+            st.markdown(query)
 
-    if prompt:
-        st.chat_message('user').markdown(prompt)
-        st.session_state.messages.append({'role': 'user', 'content': prompt})
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking…"):
+                params = st.session_state.params
+                history: List[Tuple[str, str]] = [
+                    (m["content"], st.session_state.messages[i + 1]["content"])  # type: ignore[index]
+                    for i, m in enumerate(st.session_state.messages[:-1])
+                    if m["role"] == "user"
+                    and i + 1 < len(st.session_state.messages)
+                    and st.session_state.messages[i + 1]["role"] == "assistant"
+                ]
+                # Retrieve first so we can stream answer while showing sources later
+                try:
+                    th = float(params.get("score_threshold", 0.0))
+                    docs, scores = retrieve_context(
+                        query,
+                        top_k=int(params["top_k"]),
+                        score_threshold=th if th > 0 else None,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    st.error(str(exc))
+                    return
 
-        CUSTOM_PROMPT_TEMPLATE = """
-        Use the pieces of information provided in the context to answer the user's question.
-        If you don't know the answer, just say that you don't know. Don't try to make up an answer.
-        Context: {context}
-        Question: {question}
-        """
+                prompt = build_prompt(query, docs, history)
 
-        try:
-            vectorstore = get_vectorstore()
-            qa_chain = RetrievalQA.from_chain_type(
-                llm=load_llm("mistralai/Mistral-7B-Instruct-v0.3"),
-                chain_type="stuff",
-                retriever=vectorstore.as_retriever(search_kwargs={'k': 3}),
-                return_source_documents=True,
-                chain_type_kwargs={'prompt': set_custom_prompt(CUSTOM_PROMPT_TEMPLATE)}
-            )
+                # Stream tokens
+                container = st.empty()
+                full_text = ""
+                try:
+                    console.print("[INFO] Streaming tokens from Gemini…")
+                    for token in stream_gemini_chat(
+                        prompt,
+                        model=params["model"],
+                        temperature=float(params["temperature"]),
+                        api_key=os.getenv("GEMINI_API_KEY", ""),
+                    ):
+                        full_text += token
+                        container.markdown(full_text)
+                except Exception as exc:  # noqa: BLE001
+                    console.print(f"[ERROR] Gemini streaming failed: {exc}")
+                    st.error(f"Gemini streaming failed: {exc}")
+                    return
 
-            with st.spinner("🧠 Thinking..."):
-                response = qa_chain.invoke({'query': prompt})
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": full_text}
+                )
 
-            result = response["result"]
-            source_docs = response["source_documents"]
+                if docs:
+                    with st.expander("Sources"):
+                        for i, (d, s) in enumerate(zip(docs, scores)):
+                            meta = d.metadata or {}
+                            st.markdown(
+                                f"**{i+1}.** {meta.get('source')} (page {meta.get('page')}) — score: {s}\n\n"
+                                f"<small>{d.page_content[:400]}…</small>",
+                                unsafe_allow_html=True,
+                            )
 
-            # Show assistant response
-            st.chat_message('assistant').markdown(result)
-            st.session_state.messages.append({'role': 'assistant', 'content': result})
 
-            # Show source documents
-            with st.expander("📚 Source Documents"):
-                for i, doc in enumerate(source_docs):
-                    st.markdown(f"**Source {i+1}:**\n```\n{doc.page_content[:1000]}\n```")
+def main() -> None:
+    load_dotenv(override=False)
+    st.set_page_config(page_title=APP_TITLE, page_icon="🩺", layout="wide")
+    ensure_session_state()
 
-        except Exception as e:
-            st.error(f"🚨 Error: {str(e)}")
+    st.title(APP_TITLE)
+    render_disclaimer()
+    sidebar_controls()
+
+    if not st.session_state.index_ready:
+        st.info(
+            "No vector index found. Use the sidebar to build the index from PDFs in data/."
+        )
+    render_chat()
+
 
 if __name__ == "__main__":
     main()
