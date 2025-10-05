@@ -203,7 +203,7 @@ def answer_question(
             "token_counts": {},
             "error": True,
         }
-    model_name = model or os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+    model_name = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
     try:
         docs, scores = _retrieve(

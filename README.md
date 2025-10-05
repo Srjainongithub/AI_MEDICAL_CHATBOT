@@ -29,7 +29,7 @@ Environment
 
 ```
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-1.5-flash
+GEMINI_MODEL=gemini-2.5-flash
 EMBEDDING_MODEL=models/text-embedding-004
 CHUNK_SIZE=1000
 CHUNK_OVERLAP=150

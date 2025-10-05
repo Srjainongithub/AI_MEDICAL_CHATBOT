@@ -28,7 +28,7 @@ def ensure_session_state() -> None:
         st.session_state.messages = []  # list[dict(role, content)]
     if "params" not in st.session_state:
         st.session_state.params = {
-            "model": os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
+            "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             "temperature": float(os.getenv("TEMPERATURE", "0.1")),
             "top_k": int(os.getenv("TOP_K", "4")),
             "score_threshold": 0.0,
@@ -52,13 +52,13 @@ def sidebar_controls() -> None:
 
         st.session_state.params["model"] = st.selectbox(
             "Gemini Model",
-            ["gemini-1.5-flash", "gemini-1.5-pro"],
+            ["gemini-2.5-flash", "gemini-1.5-pro"],
             index=(
-                ["gemini-1.5-flash", "gemini-1.5-pro"].index(
+                ["gemini-2.5-flash", "gemini-1.5-pro"].index(
                     st.session_state.params["model"]
                 )
                 if st.session_state.params["model"]
-                in ["gemini-1.5-flash", "gemini-1.5-pro"]
+                in ["gemini-2.5-flash", "gemini-1.5-pro"]
                 else 0
             ),
         )
